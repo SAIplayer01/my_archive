@@ -13,6 +13,7 @@ from .parser import AttachmentItem, ImageGroupBlock, ParsedPost
 log = logging.getLogger(__name__)
 
 TG_MAX_PHOTO_BYTES = int(9.5 * 1024 * 1024)  # Telegram sendPhoto limit is 10 MB
+TG_MAX_ANIMATION_BYTES = int(49.0 * 1024 * 1024)  # Telegram sendAnimation limit is 50 MB
 TG_MAX_DIM_SUM = 9800  # Telegram requires width + height <= 10000
 TG_MAX_ASPECT_RATIO = 10.0  # Extreme tall screenshots look bad or fail as photos -> sendDocument
 
@@ -21,6 +22,7 @@ TG_MAX_ASPECT_RATIO = 10.0  # Extreme tall screenshots look bad or fail as photo
 class PreparedImage:
     path: Path
     send_as_document: bool = False
+    send_as_animation: bool = False
     source_url: str = ""
 
 
@@ -52,6 +54,28 @@ def _ext_from_url_or_mime(url: str, content_type: str, default: str = ".jpg") ->
     return default
 
 
+def _has_gif_magic(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(6)
+        return head in (b"GIF87a", b"GIF89a")
+    except OSError:
+        return False
+
+
+def _is_animated_gif(path: Path) -> bool:
+    if not _has_gif_magic(path):
+        return False
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(path) as img:
+            return bool(getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1)
+    except Exception:
+        # If Pillow cannot inspect or isn't installed, treat any valid GIF as animated
+        return True
+
+
 def download_and_prepare_image(
     client: ForumHttpClient,
     url: str,
@@ -63,9 +87,9 @@ def download_and_prepare_image(
     raw_path = work_dir / f"img_{index:03d}{ext}"
 
     # External image hosts sometimes reject forum referer; try without referer first if external, fallback with referer
-    res = client.download_file(url, raw_path, referer=None, max_bytes=30 * 1024 * 1024)
+    res = client.download_file(url, raw_path, referer=None, max_bytes=TG_MAX_ANIMATION_BYTES)
     if not res.ok:
-        res = client.download_file(url, raw_path, referer=referer, max_bytes=30 * 1024 * 1024)
+        res = client.download_file(url, raw_path, referer=referer, max_bytes=TG_MAX_ANIMATION_BYTES)
     if not res.ok or not res.path:
         if client.quiet_logs:
             log.warning("Failed to download image #%d", index)
@@ -79,9 +103,19 @@ def download_and_prepare_image(
         raw_path.replace(renamed)
         raw_path = renamed
 
-    # Animated GIFs should be sent as-is (or via document/animation) without Pillow flattening frames
-    if final_ext == ".gif" or res.content_type == "image/gif":
-        return PreparedImage(path=raw_path, send_as_document=(res.size_bytes > TG_MAX_PHOTO_BYTES), source_url=url)
+    # Detect animated GIFs by extension, MIME, OR magic bytes (GIF87a/GIF89a)
+    if final_ext == ".gif" or res.content_type == "image/gif" or _has_gif_magic(raw_path):
+        if raw_path.suffix.lower() != ".gif":
+            gif_path = raw_path.with_suffix(".gif")
+            raw_path.replace(gif_path)
+            raw_path = gif_path
+        if _is_animated_gif(raw_path):
+            return PreparedImage(
+                path=raw_path,
+                send_as_animation=True,
+                send_as_document=False,
+                source_url=url,
+            )
 
     return _normalize_image_for_telegram(raw_path, url)
 
@@ -98,6 +132,17 @@ def _normalize_image_for_telegram(path: Path, source_url: str) -> PreparedImage:
 
     try:
         with Image.open(path) as img:
+            # Handle animated WebP / APNG by preserving animation as GIF for Telegram sendAnimation
+            if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                gif_path = path.with_suffix(".anim.gif")
+                try:
+                    img.save(gif_path, format="GIF", save_all=True, loop=0)
+                    if gif_path.stat().st_size <= TG_MAX_ANIMATION_BYTES:
+                        return PreparedImage(path=gif_path, send_as_animation=True, source_url=source_url)
+                except Exception as exc:
+                    log.warning("Failed converting animated %s to GIF: %s", path.name, exc)
+                return PreparedImage(path=path, send_as_document=True, source_url=source_url)
+
             img = ImageOps.exif_transpose(img)
             w, h = img.size
             if w <= 0 or h <= 0:

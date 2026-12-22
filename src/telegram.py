@@ -189,6 +189,7 @@ class TelegramSender:
                     if self._first_sent_msg_id is None and method in (
                         "sendMessage",
                         "sendPhoto",
+                        "sendAnimation",
                         "sendMediaGroup",
                         "sendVideo",
                         "sendDocument",
@@ -256,12 +257,40 @@ class TelegramSender:
             else:
                 self.send_text_html(msg)
 
+    def send_animation_file(
+        self,
+        path: Path,
+        filename: str,
+        caption_html: str | None = None,
+        caption_above: bool = True,
+    ) -> None:
+        data: dict[str, Any] = {}
+        if caption_html:
+            data["caption"] = caption_html
+            data["parse_mode"] = "HTML"
+            if caption_above:
+                data["show_caption_above_media"] = "true"
+        try:
+            with path.open("rb") as fh:
+                self._call("sendAnimation", data, files={"animation": (filename, fh)})
+        except RuntimeError as exc:
+            if "show_caption_above_media" in str(exc) and "show_caption_above_media" in data:
+                data.pop("show_caption_above_media", None)
+                with path.open("rb") as fh:
+                    self._call("sendAnimation", data, files={"animation": (filename, fh)})
+            else:
+                log.warning("sendAnimation failed (%s), falling back to sendDocument for %s", exc, filename)
+                self._send_document_file(path, filename, caption_html=caption_html)
+
     def send_single_image(
         self,
         img: PreparedImage,
         caption_html: str | None = None,
         caption_above: bool = True,
     ) -> None:
+        if img.send_as_animation:
+            self.send_animation_file(img.path, img.path.name, caption_html=caption_html, caption_above=caption_above)
+            return
         if img.send_as_document:
             self._send_document_file(img.path, img.path.name, caption_html=caption_html)
             return
@@ -297,30 +326,41 @@ class TelegramSender:
                 self.send_text_html(caption_html)
             return
 
-        photo_imgs = [i for i in images if not i.send_as_document]
-        doc_imgs = [i for i in images if i.send_as_document]
+        # Partition into consecutive runs preserving exact original order:
+        # Telegram sendMediaGroup only supports static photos/videos, NOT animated GIFs.
+        runs: list[tuple[str, list[PreparedImage]]] = []
+        for img in images:
+            kind = "anim" if img.send_as_animation else ("doc" if img.send_as_document else "photo")
+            if runs and runs[-1][0] == kind and kind == "photo":
+                runs[-1][1].append(img)
+            else:
+                runs.append((kind, [img]))
 
-        # If all images must be documents (e.g. extreme long screenshots), send caption first then docs
-        if not photo_imgs:
-            if caption_html:
-                self.send_text_html(caption_html)
-            for d in doc_imgs:
-                self._send_document_file(d.path, d.path.name)
-            return
-
-        # Batch photos in chunks of 10 (Telegram sendMediaGroup max = 10)
-        for batch_idx in range(0, len(photo_imgs), TG_MAX_ALBUM):
-            batch = photo_imgs[batch_idx : batch_idx + TG_MAX_ALBUM]
-            batch_caption = caption_html if batch_idx == 0 else None
-
-            if len(batch) == 1:
-                self.send_single_image(batch[0], caption_html=batch_caption, caption_above=caption_above)
-                continue
-
-            self._send_photo_album(batch, caption_html=batch_caption, caption_above=caption_above)
-
-        for d in doc_imgs:
-            self._send_document_file(d.path, d.path.name)
+        remaining_caption = caption_html
+        for kind, items in runs:
+            if kind == "photo":
+                for batch_idx in range(0, len(items), TG_MAX_ALBUM):
+                    batch = items[batch_idx : batch_idx + TG_MAX_ALBUM]
+                    batch_caption = remaining_caption
+                    remaining_caption = None
+                    if len(batch) == 1:
+                        self.send_single_image(batch[0], caption_html=batch_caption, caption_above=caption_above)
+                    else:
+                        self._send_photo_album(batch, caption_html=batch_caption, caption_above=caption_above)
+            elif kind == "anim":
+                self.send_animation_file(
+                    items[0].path,
+                    items[0].path.name,
+                    caption_html=remaining_caption,
+                    caption_above=caption_above,
+                )
+                remaining_caption = None
+            else:
+                # Document fallback (e.g. extreme long screenshot)
+                if remaining_caption:
+                    self.send_text_html(remaining_caption)
+                    remaining_caption = None
+                self._send_document_file(items[0].path, items[0].path.name)
 
     def _send_photo_album(
         self,
